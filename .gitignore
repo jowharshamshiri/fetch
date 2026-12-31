@@ -1,0 +1,2 @@
+# Bazel's convenience links, when Bazel is run here directly.
+/bazel-*

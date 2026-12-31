@@ -1,0 +1,2 @@
+-- What its functions may do beside giving their results.
+pub mod Allows

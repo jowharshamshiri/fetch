@@ -1,0 +1,311 @@
+//! Downloads a file or an archive in a build script, and refuses any but the one with the right SHA-256.
+//!
+//! ```rust
+//! #![dialect(Rust)]
+//! fn main() {
+//!     let sources = fetch::unpacked("https://example.org/z-1.0.tar.xz", "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03");
+//!     cmake::build(format!("{sources}/z-1.0").as_str());
+//! }
+//! ```
+//!
+//! It runs the computer's own `curl`, `sha256sum` or `shasum`, and `tar`. It keeps what it downloaded in a folder beside `OUT_DIR`, compares it each time that
+//! the script runs, and unpacks it anew.
+#![dialect(Rust)]
+
+use process::Command;
+use std::fmt::{self, Display, Formatter};
+use std::path::Path;
+use std::{env, fs};
+
+/// Why there is nothing: in words for the person who builds.
+pub struct Error(String);
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The path of the file at this address, whose SHA-256 is this. If it cannot be had, or is another, the build ends with why.
+pub fn file(url: &str, sha256: &str) -> String {
+    or_ended(try_file(url, sha256))
+}
+
+/// The folder with what the archive at this address holds, whose SHA-256 is this. If it cannot be had, or is another, the build ends with why.
+pub fn unpacked(url: &str, sha256: &str) -> String {
+    or_ended(try_unpacked(url, sha256))
+}
+
+/// [`file`], for a script that goes on after a failure.
+pub fn try_file(url: &str, sha256: &str) -> Result<String, Error> {
+    let wanted = Wanted::of(url, sha256)?;
+    Places::of_script()?.file(&wanted)
+}
+
+/// [`unpacked`], for a script that goes on after a failure.
+pub fn try_unpacked(url: &str, sha256: &str) -> Result<String, Error> {
+    let wanted = Wanted::of(url, sha256)?;
+    if !is_archive(&wanted.name) {
+        return Err(Error(format!("{} is no archive that can be unpacked, by its name: one ends in .tar, .tar.gz, .tgz, .tar.xz, .txz, .tar.bz2 or .tar.zst", wanted.name)));
+    }
+    Places::of_script()?.unpacked(&wanted)
+}
+
+/// What a script asks for.
+struct Wanted {
+    url: String,
+    sha256: String,
+    /// The name that it is kept by.
+    name: String,
+}
+
+impl Wanted {
+    fn of(url: &str, sha256: &str) -> Result<Wanted, Error> {
+        if !url.starts_with("https://") {
+            return Err(Error(format!("{url} does not start with https://")));
+        }
+        if !is_digest(sha256) {
+            return Err(Error(format!("{sha256:?} is no SHA-256: it has 64 characters, of 0 to 9 and a to f")));
+        }
+        Ok(Wanted { url: url.to_string(), sha256: sha256.to_string(), name: name_of(url) })
+    }
+}
+
+/// Where a script's downloads go, and how they come.
+struct Places {
+    /// The folder that keeps them, each in one of its own, by its digest.
+    downloads: String,
+    /// The folder that they are unpacked in, which is this script's alone.
+    unpacked: String,
+    is_offline: bool,
+    /// The program that downloads: `curl`, or what a test has in its place.
+    curl: String,
+}
+
+impl Places {
+    fn of_script() -> Result<Places, Error> {
+        // Not in OUT_DIR itself: a build may read all of that, and an archive may hold any name and link.
+        let out = env::var("OUT_DIR").ok().filter(|out| out.starts_with('/'));
+        let beside = match out.as_ref().and_then(|out| out.trim_end_matches('/').rsplit_once('/')) {
+            Some((folder, _)) => format!("{folder}/fetched"),
+            None => return Err(Error(String::from("there is no OUT_DIR to keep downloads beside: only a build script can fetch"))),
+        };
+        let shared = variable("FETCH_DIR");
+        if let Some(folder) = &shared {
+            if !folder.starts_with('/') {
+                return Err(Error(format!("FETCH_DIR is {folder}, and has to be a whole path, from /")));
+            }
+        }
+        let is_offline = variable("FETCH_OFFLINE").is_some_and(|value| value != "0");
+        Ok(Places { downloads: shared.unwrap_or(beside.clone()), unpacked: beside, is_offline, curl: String::from("curl") })
+    }
+
+    /// Has the file there, and compares it, whether it is new or was kept.
+    fn file(&self, wanted: &Wanted) -> Result<String, Error> {
+        let folder = format!("{}/{}", self.downloads, wanted.sha256);
+        let file = format!("{folder}/{}", wanted.name);
+        if there(&file) && digest_of(&file)? == wanted.sha256 {
+            return Ok(file);
+        }
+        if self.is_offline {
+            return Err(Error(format!("{} is not kept here, and FETCH_OFFLINE is set. Build once without that", wanted.url)));
+        }
+        made(&folder)?;
+        // A name that no other build has. The file gets its own once it is the right one.
+        let part = format!("{folder}/.{}.{}", wanted.name, std::process::id());
+        let taken = self.download(wanted, &part, &file);
+        if taken.is_err() {
+            // That it stays is no reason to say something else than what went wrong: nothing reads it.
+            let _ = fs::remove_file(part.as_str());
+        }
+        taken.map(|()| file)
+    }
+
+    fn download(&self, wanted: &Wanted, part: &str, file: &str) -> Result<(), Error> {
+        let options = ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "30", "-o", part, "--", wanted.url.as_str()];
+        tool(&self.curl, &options).map_err(|error| Error(format!("{} cannot be downloaded. {error}", wanted.url)))?;
+        let digest = digest_of(part)?;
+        if digest != wanted.sha256 {
+            return Err(Error(format!("{} is not the file that the build script names, and nothing of it was used. Its SHA-256 is {digest}, and not {}", wanted.url, wanted.sha256)));
+        }
+        fs::rename(part, file).map_err(|error| Error(format!("{file} cannot be kept: {error}")))
+    }
+
+    /// Unpacks the file into an empty folder. What an earlier run unpacked may have been changed since, so nothing of it stays.
+    fn unpacked(&self, wanted: &Wanted) -> Result<String, Error> {
+        let folder = format!("{}/{}/unpacked", self.unpacked, wanted.sha256);
+        emptied(&folder)?;
+        let file = self.file(wanted)?;
+        made(&folder)?;
+        // With the files as this user's own, also where root builds.
+        if let Err(error) = tool("tar", &["-xf", file.as_str(), "--no-same-owner", "-C", folder.as_str()]) {
+            emptied(&folder)?;
+            return Err(Error(format!("{} cannot be unpacked. {error}", wanted.name)));
+        }
+        Ok(folder)
+    }
+}
+
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|letter| matches!(letter, '0'..='9' | 'a'..='f'))
+}
+
+/// The name that a download is kept by: the last of its address, with nothing in it that a path or an option would take for something else.
+fn name_of(url: &str) -> String {
+    let path = url.split(|letter: char| letter == '?' || letter == '#').next().unwrap_or(url);
+    let last = path.rsplit('/').next().unwrap_or("");
+    let name: String = last.chars().map(|letter| if letter.is_ascii_alphanumeric() || matches!(letter, '.' | '-' | '_' | '+') { letter } else { '_' }).collect();
+    if name.is_empty() || name.starts_with('.') || name.starts_with('-') || name == "unpacked" { format!("download_{name}") } else { name }
+}
+
+fn is_archive(name: &str) -> bool {
+    [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar.zst"].iter().any(|ending| name.ends_with(*ending))
+}
+
+/// The value of a variable, and the script runs again when it changes.
+fn variable(name: &str) -> Option<String> {
+    println!("cargo::rerun-if-env-changed={name}");
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+fn there(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+fn made(folder: &str) -> Result<(), Error> {
+    fs::create_dir_all(folder).map_err(|error| Error(format!("{folder} cannot be made: {error}")))
+}
+
+/// Removes a folder with all that is in it, if it is there.
+fn emptied(folder: &str) -> Result<(), Error> {
+    if !there(folder) || fs::remove_dir_all(folder).is_ok() {
+        return Ok(());
+    }
+    // An archive can hold folders that nobody may write to.
+    tool("chmod", &["-R", "u+rwX", "--", folder])?;
+    fs::remove_dir_all(folder).map_err(|error| Error(format!("{folder} cannot be removed: {error}")))
+}
+
+/// Runs a tool, and gives what it said.
+fn tool(program: &str, arguments: &[&str]) -> Result<String, Error> {
+    let mut command = Command::new(program);
+    command.args(arguments.iter().map(|argument| *argument));
+    let output = command.output().map_err(|error| Error(format!("`{program}` cannot be started: {error}. Install it")))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    let lines: Vec<&str> = said.lines().filter(|line| !line.trim().is_empty()).collect();
+    Err(Error(format!("`{program}` said: {}", lines.join("\n"))))
+}
+
+fn digest_of(path: &str) -> Result<String, Error> {
+    // Linux has the one, and a Mac the other.
+    let said = match Command::new("sha256sum").arg("--version").output() {
+        Ok(_) => tool("sha256sum", &["--", path])?,
+        Err(_) => tool("shasum", &["-a", "256", "--", path])?,
+    };
+    match said.split_whitespace().next() {
+        Some(digest) if is_digest(digest) => Ok(digest.to_string()),
+        _ => Err(Error(format!("the SHA-256 of {path} cannot be told: {}", said.trim()))),
+    }
+}
+
+/// Ends the build with what is wrong.
+fn or_ended(got: Result<String, Error>) -> String {
+    match got {
+        Ok(path) => path,
+        Err(error) => {
+            for line in error.0.lines() {
+                println!("cargo::error={line}");
+            }
+            process::exit(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Places, Wanted, digest_of, emptied, is_archive, is_digest, made, name_of, there, tool, try_file, try_unpacked};
+    use std::{env, fs};
+
+    const DIGEST: &str = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
+
+    #[test]
+    fn a_download_is_kept_by_a_plain_name() {
+        assert_eq!(name_of("https://a.org/x/z-1.0.tar.xz?raw=1#top"), "z-1.0.tar.xz");
+        assert_eq!(name_of("https://a.org/x/two words"), "two_words");
+        assert_eq!(name_of("https://a.org/.."), "download_..");
+        assert_eq!(name_of("https://a.org/"), "download_");
+        assert_eq!(name_of("https://a.org/unpacked"), "download_unpacked");
+    }
+
+    #[test]
+    fn an_archive_is_known_by_its_name() {
+        assert!(is_archive("a.tar.xz") && is_archive("a.tgz") && !is_archive("a.zip") && !is_archive("tar"));
+        assert!(is_digest(DIGEST) && !is_digest("ABC") && !is_digest(&DIGEST.to_uppercase()));
+    }
+
+    #[test]
+    fn what_cannot_be_right_is_refused_before_anything_is_asked_for() {
+        assert!(try_file("http://a.org/x", DIGEST).is_err_and(|e| e.0.contains("https://")));
+        assert!(try_file("https://a.org/x", "abc").is_err_and(|e| e.0.contains("no SHA-256")));
+        assert!(try_unpacked("https://a.org/x.zip", DIGEST).is_err_and(|e| e.0.contains("no archive")));
+    }
+
+    /// A folder of the test's own, with an archive in it, a stand-in for `curl` that brings that, and the archive's digest.
+    fn with_an_archive(test: &str) -> (String, Places, Wanted) {
+        let top = format!("{}/fetch-{test}-{}", env::temp_dir().display(), std::process::id());
+        emptied(&top).unwrap();
+        made(&format!("{top}/z-1.0")).unwrap();
+        fs::write(format!("{top}/z-1.0/z.c"), "int z;\n").unwrap();
+        tool("tar", &["-cf", format!("{top}/sent").as_str(), "-C", top.as_str(), "z-1.0"]).unwrap();
+        let curl = format!("{top}/curl");
+        fs::write(curl.as_str(), format!("#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{top}/sent' \"$2\"\n")).unwrap();
+        tool("chmod", &["+x", curl.as_str()]).unwrap();
+        let wanted = Wanted::of("https://a.org/z-1.0.tar", digest_of(&format!("{top}/sent")).unwrap().as_str()).unwrap();
+        (top.clone(), Places { downloads: format!("{top}/kept"), unpacked: format!("{top}/fetched"), is_offline: false, curl }, wanted)
+    }
+
+    #[test]
+    fn another_file_than_the_named_one_is_refused_and_nothing_of_it_stays() {
+        let (top, places, wanted) = with_an_archive("another");
+        let sent = wanted.sha256;
+        let wanted = Wanted { sha256: DIGEST.to_string(), ..wanted };
+        for got in [places.file(&wanted), places.unpacked(&wanted)] {
+            assert!(got.is_err_and(|e| e.0.contains(sent.as_str()) && e.0.contains(DIGEST)));
+        }
+        assert!(!there(&format!("{top}/fetched")));
+        assert!(fs::read_dir(format!("{top}/kept/{DIGEST}")).unwrap().next().is_none());
+        emptied(&top).unwrap();
+    }
+
+    #[test]
+    fn what_was_changed_since_is_not_used_again() {
+        let (top, places, wanted) = with_an_archive("changed");
+        let source = format!("{}/z-1.0/z.c", places.unpacked(&wanted).unwrap());
+        assert_eq!(fs::read_to_string(source.as_str()).unwrap(), "int z;\n");
+        // No download is needed for this: it is offline from here on.
+        let places = Places { is_offline: true, ..places };
+        fs::write(source.as_str(), "int y;\n").unwrap();
+        fs::write(format!("{top}/fetched/{}/unpacked/more", wanted.sha256), "").unwrap();
+        tool("chmod", &["a-w", format!("{top}/fetched/{}/unpacked/z-1.0", wanted.sha256).as_str()]).unwrap();
+        let folder = places.unpacked(&wanted).unwrap();
+        assert_eq!(fs::read_to_string(source.as_str()).unwrap(), "int z;\n");
+        assert!(!there(&format!("{folder}/more")));
+        // The archive itself.
+        let kept = places.file(&wanted).unwrap();
+        fs::write(kept.as_str(), "another").unwrap();
+        assert!(places.unpacked(&wanted).is_err_and(|e| e.0.contains("FETCH_OFFLINE")));
+        assert!(!there(&folder));
+        assert_eq!(Places { is_offline: false, ..places }.file(&wanted).unwrap(), kept);
+        assert_eq!(digest_of(&kept).unwrap(), wanted.sha256);
+        emptied(&top).unwrap();
+    }
+}

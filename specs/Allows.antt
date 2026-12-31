@@ -1,0 +1,7 @@
+-- Its functions start programs, read and write files, and print for the build.
+from Prim.Native.String use String
+from RattleDescriptions.Mode use Allowance, unrestricted
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances {𝓁} : List (String × Allowance {𝓁})
+allowances = [ ("", unrestricted) ]
